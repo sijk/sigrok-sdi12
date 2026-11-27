@@ -44,6 +44,10 @@ CONTINUOUS_RE = re.compile(r'(R|RC)([0-9])')
 IDENTIFY_PARAM_RE = re.compile(r'I(.+)_([0-9]{3})')
 VALUE_RE = re.compile(r'[+-]?[0-9]+(?:\.[0-9]+)?')
 
+# A normal SDI-12 line is at most about 75 characters. Leave plenty of
+# room for extended commands, but stop unbounded growth on malformed input.
+MAX_FRAME_CHARS = 256
+
 class Ann:
     BREAK, COMMAND, ADDRESS, COMMAND_NAME, COMMAND_ARG, \
     MEASUREMENT, RESPONDER, RESPONSE, IDENTIFICATION, ID_VERSION, \
@@ -155,7 +159,7 @@ class Decoder(srd.Decoder):
         self.last_cmd = None
         self.crc_by_addr = {}
         self.ext_text_active = False
-        self.ext_text_addr = None
+        self.drop_frame = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -197,7 +201,11 @@ class Decoder(srd.Decoder):
         ptype, rxtx, pdata = data
 
         if ptype == 'BREAK':
-            self.handle_break(ss, es, rxtx)
+            if self.drop_frame:
+                self.drop_frame = False
+            self.handle_break(ss, es)
+            return
+        if self.drop_frame:
             return
         if ptype != 'FRAME':
             return
@@ -208,6 +216,17 @@ class Decoder(srd.Decoder):
         # byte frame just before the BREAK packet. SDI-12 has no NUL
         # characters, so ignore such a frame while no frame is pending.
         if not valid and value == 0 and not self.frame:
+            return
+
+        # Stop unbounded growth on malformed or wrongly configured input.
+        # Wait for the next BREAK so that the decoder can resynchronize.
+        if len(self.frame) >= MAX_FRAME_CHARS:
+            self.put_ann(self.frame[0][0], self.frame[-1][1], Ann.ERROR,
+                ['Frame exceeds {} characters; waiting for BREAK'.format(
+                     MAX_FRAME_CHARS), 'Oversized frame', 'Frame too long'])
+            self.frame = []
+            self.ext_text_active = False
+            self.drop_frame = True
             return
 
         # Close a frame when the data line stayed idle for too long. The
@@ -230,7 +249,6 @@ class Decoder(srd.Decoder):
             self.put_ann(ss, es, Ann.DATA_TEXT,
                 ['End of text (ETX)', 'ETX'])
             self.ext_text_active = False
-            self.ext_text_addr = None
             self.last_char_es = es
             return
 
@@ -248,7 +266,7 @@ class Decoder(srd.Decoder):
                 self.frame[-2][2] == 0x0D:
             self.flush_frame()
 
-    def handle_break(self, ss, es, rxtx):
+    def handle_break(self, ss, es):
         self.flush_frame(incomplete=bool(self.frame))
 
         texts = ['BREAK']
@@ -262,7 +280,6 @@ class Decoder(srd.Decoder):
                      'Short BREAK', 'BREAK'])
         self.put_ann(ss, es, Ann.BREAK, texts)
         self.ext_text_active = False
-        self.ext_text_addr = None
 
     def flush_frame(self, incomplete=False):
         chars = self.frame
@@ -281,9 +298,9 @@ class Decoder(srd.Decoder):
                  'Incomplete'])
 
         if text.endswith('!'):
-            self.parse_command(chars, text, incomplete)
+            self.parse_command(chars, text)
         else:
-            self.parse_response(chars, text, incomplete)
+            self.parse_response(chars, text)
 
     def store_command(self, ctx):
         self.last_cmd = ctx
@@ -291,7 +308,7 @@ class Decoder(srd.Decoder):
         if addr in VALID_ADDRESSES:
             self.cmd_by_addr[addr] = ctx
 
-    def parse_command(self, chars, text, incomplete=False):
+    def parse_command(self, chars, text):
         addr = text[0]
         rest = text[1:-1]
 
@@ -498,9 +515,8 @@ class Decoder(srd.Decoder):
         self.put_chars(chars, index, index + 1, Ann.DATA_TEXT,
             ['End of text (ETX)', 'ETX'])
         self.ext_text_active = False
-        self.ext_text_addr = None
 
-    def parse_response(self, chars, text, incomplete=False):
+    def parse_response(self, chars, text):
         raw = text.rstrip('\r\n')
         has_etx = raw.endswith('\x03')
         if has_etx:
@@ -536,6 +552,23 @@ class Decoder(srd.Decoder):
         self.put_chars(chars, 0, 1, Ann.RESPONDER,
             ['Responder: {}'.format(addr), 'Addr: {}'.format(addr), addr])
         ctx = self.cmd_by_addr.get(addr)
+        last = self.last_cmd
+        if last:
+            expected = last.get('address')
+            if expected in VALID_ADDRESSES:
+                is_change = last.get('kind') == 'change_address'
+                allowed = {expected}
+                if is_change:
+                    allowed.add(last.get('new_address'))
+                if addr in allowed:
+                    if is_change:
+                        ctx = last
+                else:
+                    self.put_chars(chars, 0, 1, Ann.ERROR,
+                        ['Unexpected responder: {} (last command '
+                         'addressed {})'.format(addr, expected),
+                         'Unexpected responder', 'Responder'])
+                    ctx = None
         kind = ctx.get('kind') if ctx else None
 
         crc_expected = False
@@ -572,7 +605,6 @@ class Decoder(srd.Decoder):
         # Text block started with STX directly after the address.
         if content.startswith('\x02'):
             self.ext_text_active = True
-            self.ext_text_addr = addr
             body = content[1:]
             if body:
                 self.put_chars(chars, content_start + 1,
@@ -583,10 +615,21 @@ class Decoder(srd.Decoder):
             return
 
         if not content:
-            if kind in ('measurement', 'identify_measurement'):
+            base = ctx.get('base') if ctx else None
+            if kind == 'identify_param':
+                self.put_chars(chars, 0, len(raw), Ann.WARNING,
+                    ['Invalid measurement parameter',
+                     'Invalid parameter', 'Invalid'])
+            elif kind == 'measurement' and (
+                    base == 'V' or (base and base.startswith('M'))):
                 self.put_chars(chars, 0, len(raw), Ann.SERVICE_REQUEST,
                     ['Service request / measurement complete',
                      'Service request', 'SR'])
+            elif kind in ('measurement', 'identify_measurement',
+                    'send_identification'):
+                self.put_chars(chars, 0, len(raw), Ann.WARNING,
+                    ['Unexpected empty response',
+                     'Unexpected empty response', 'Empty'])
             elif kind in ('data', 'continuous', 'binary_data'):
                 self.put_chars(chars, 0, len(raw), Ann.DATA_TEXT,
                     ['No data returned (measurement aborted)',
@@ -610,7 +653,7 @@ class Decoder(srd.Decoder):
         elif kind == 'identify_param':
             self.parse_identify_parameter(chars, content, content_start)
         elif kind in ('data', 'continuous'):
-            self.parse_data_values(chars, content, content_start, ctx)
+            self.parse_data_values(chars, content, content_start)
         elif kind == 'binary_data':
             self.put_chars(chars, content_start,
                 content_start + len(content), Ann.DATA_TEXT,
@@ -704,11 +747,8 @@ class Decoder(srd.Decoder):
             Ann.MEASUREMENT_COUNT,
             ['Measurement count: {}'.format(count),
              '{} values'.format(count), count_text])
-        if ctx:
-            ctx['time'] = wait_seconds
-            ctx['count'] = count
 
-    def parse_data_values(self, chars, content, offset, ctx):
+    def parse_data_values(self, chars, content, offset):
         last_end = 0
         values = list(VALUE_RE.finditer(content))
         if not values:
@@ -792,9 +832,16 @@ class Decoder(srd.Decoder):
         if ',' in content and content.endswith(';'):
             self.parse_identify_parameter(chars, content, offset)
             return
-        if re.fullmatch(r'(?:[+-]?[0-9]+(?:\.[0-9]+)?)+', content):
-            self.parse_data_values(chars, content, offset, None)
-            return
+        if content and content[0] in '+-0123456789':
+            pos = 0
+            while pos < len(content):
+                match = VALUE_RE.match(content, pos)
+                if not match:
+                    break
+                pos = match.end()
+            if pos == len(content):
+                self.parse_data_values(chars, content, offset)
+                return
         self.put_chars(chars, offset, offset + len(content),
             Ann.DATA_TEXT,
             ['Response text: {}'.format(content), content, 'Text'])
